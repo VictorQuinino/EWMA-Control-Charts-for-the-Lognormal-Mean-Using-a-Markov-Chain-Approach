@@ -1,9 +1,13 @@
+# =========================================================
+# PROGRAM A: DISTRIBUTION OF Y BY THE MARKOV CHAIN (MCDY), SHEWHART LIMITS,
+# ARL0/ARL1, SDRL AND MRL (Section 3, Table 1)
+# The limits are the weighted empirical quantiles at the interval midpoints.
+# Saves MCA_LN_results.RData for Programs B, AZ, CZ, EQL_A and EQL_Z.
+# =========================================================
 library(pracma)
-library(expm)
 library(writexl)
 library(Rcpp)
 library(rstudioapi)
-
 clear()
 tic()
 setwd(dirname(rstudioapi::getActiveDocumentContext()$path))
@@ -13,410 +17,186 @@ options(digits = 15)
 # =========================================================
 # INPUTS
 # =========================================================
-
-d <- 200000
-n <- 5
+d       <- 500000      # number of intervals (Table 1)
+n       <- 5
+eps_Ly  <- 1e-8
+use_fft <- FALSE       # TRUE: same results, much faster for large d
 
 # ---------- IN-CONTROL ----------
-mu_0 <- 0
+mu_0    <- 0
 sigma_0 <- 0.2
-uu0=mu_0+0.5*(sigma_0^2)-0.5*log((exp(sigma_0^2)+(n-1))/n)+log(n)
-ss0=(log((exp(sigma_0^2)+(n-1))/n))^0.5
-Epson=0.999999
-Ly_0 <- qlnorm(Epson, uu0, ss0)
 
 # ---------- OUT-OF-CONTROL ----------
-mu_1 <- 0
-sigma_1 <- 0.2
-uu1=mu_1+0.5*(sigma_1^2)-0.5*log((exp(sigma_1^2)+(n-1))/n)+log(n)
-ss1=(log((exp(sigma_1^2)+(n-1))/n))^0.5
-Ly_1 <- qlnorm(Epson, uu1, ss1)
+# example of Subsection 3.3: increases of about 3.02% in the mean
+# and 46.72% in the standard deviation of X
+mu_1    <- 0.01
+sigma_1 <- 0.282
 
 # =========================================================
-# RCPP MCA CORE
+# L_y FROM THE ORDER-STATISTICS BOUND (Eq. (3))
+# P(Y > Ly) <= P{X_(n) + (n-1) X_(n-1) > Ly} = eps
 # =========================================================
+tail_T <- function(L, n, sigma, mu = 0){
+  zs <- (log(L / n) - mu) / sigma
+  a  <- pbinom(1, n, pnorm(zs, lower.tail = FALSE), lower.tail = FALSE)
+  g  <- function(z){
+    n * (n - 1) * pnorm(z)^(n - 2) * dnorm(z) *
+      pnorm((log(L - (n - 1) * exp(mu + sigma * z)) - mu) / sigma,
+            lower.tail = FALSE)
+  }
+  a + integrate(g, -Inf, zs, rel.tol = 1e-10, abs.tol = 1e-16)$value
+}
 
+Ly_bound <- function(n, sigma, mu = 0, eps = 1e-8){
+  L0 <- uniroot(function(L) tail_T(L, n, sigma, 0) - eps,
+                c(n * 1.0001, 1e7), tol = 1e-12)$root
+  L0 * exp(mu)                       # mu acts only as a scale parameter
+}
+
+# =========================================================
+# MARKOV CHAIN FOR Y (MCDY): f_Y = b P^n
+# Exact first step from Y_0 = 0 (state E0), then n - 1 transitions with the
+# midpoint kernel p_ij = F(S_j - Ebar_i) - F(S_{j-1} - Ebar_i) and row
+# normalization. Since the rows of P are shifted copies of the same kernel,
+# P is not stored (memory linear in d).
+# use_fft = TRUE computes the same products b P^t by fast convolution, which
+# is much faster for large d.
+# =========================================================
 cppFunction('
-
-NumericVector MCA_core_cpp(
-    NumericVector k,
-    NumericVector Srow,
-    int d,
-    int n,
-    int m
-){
-
-    NumericVector f(d);
-
-    f[0] = 1.0;
-
-    for(int iter = 0; iter < n; iter++){
-
-        NumericVector g(d);
-
-        for(int h = 0; h < m; h++){
-
-            double kh = k[h];
-
-            if(kh <= 0.0)
-                continue;
-
-            int i_max = d - h;
-
-            for(int i = 0; i < i_max; i++){
-
-                g[h + i] += kh * (f[i] / Srow[i]);
-            }
-        }
-
-        double sg = 0.0;
-
-        for(int i = 0; i < d; i++){
-
-            if(!R_finite(g[i]) || g[i] < 0.0)
-                g[i] = 0.0;
-
-            sg += g[i];
-        }
-
-        if(sg <= 0.0){
-
-            stop("Numerical instability: sum(g)=0");
-        }
-
-        for(int i = 0; i < d; i++){
-
-            f[i] = g[i] / sg;
-        }
+NumericVector MCA_core_cpp(NumericVector k, NumericVector Srow, NumericVector f0,
+                           int d, int steps, int m){
+  NumericVector f = clone(f0);
+  for(int iter = 0; iter < steps; iter++){
+    NumericVector g(d);
+    for(int h = 0; h < m; h++){
+      double kh = k[h];
+      if(kh <= 0.0) continue;
+      int i_max = d - h;
+      for(int i = 0; i < i_max; i++) g[h + i] += kh * (f[i] / Srow[i]);
     }
-
-    return f;
-}
-')
-
-# =========================================================
-# SAFE WEIGHTED QUANTILE
-# =========================================================
-
-safe_weighted_quantile <- function(
-    x,
-    w,
-    probs
-){
-  
-  ok <- is.finite(x) &
-    is.finite(w) &
-    (w >= 0)
-  
-  x <- x[ok]
-  w <- w[ok]
-  
-  sw <- sum(w)
-  
-  if(sw <= 0){
-    
-    stop("Invalid weights")
+    double sg = 0.0;
+    for(int i = 0; i < d; i++){
+      if(!R_finite(g[i]) || g[i] < 0.0) g[i] = 0.0;
+      sg += g[i];
+    }
+    if(sg <= 0.0) stop("Numerical instability: sum(g)=0");
+    for(int i = 0; i < d; i++) f[i] = g[i] / sg;
   }
-  
-  w <- w / sw
-  
-  ord <- order(x)
-  
-  x <- x[ord]
-  w <- w[ord]
-  
-  cw <- cumsum(w)
-  
-  sapply(probs, function(p){
-    
-    x[which(cw >= p)[1]]
-  })
-}
+  return f;
+}')
 
-# =========================================================
-# MCA FUNCTION
-# =========================================================
-
-MCA_LN <- function(
-    d,
-    n,
-    mu,
-    sigma,
-    Ly
-){
-  
-  # -------------------------------------------------------
-  # GRID
-  # -------------------------------------------------------
-  
+MCA_LN <- function(d, n, mu, sigma, Ly, use_fft = FALSE){
   delta <- Ly / d
-  
-  grid <- seq(
-    0,
-    Ly,
-    length.out = d + 1
-  )
-  
-  State <- cbind(
-    grid[1:d],
-    grid[2:(d + 1)]
-  )
-  
-  mid <- rowMeans(State)
-  
-  # -------------------------------------------------------
-  # EXACT KERNEL
-  # (MESMO MÉTODO ORIGINAL)
-  # -------------------------------------------------------
-  
-  x <- mid - mid[1]
-  
-  hi <- x + delta/2
-  
-  lo <- pmax(
-    x - delta/2,
-    0
-  )
-  
-  Fhi <- plnorm(
-    hi,
-    meanlog = mu,
-    sdlog = sigma
-  )
-  
-  Flo <- plnorm(
-    lo,
-    meanlog = mu,
-    sdlog = sigma
-  )
-  
-  k <- Fhi - Flo
-  
-  # -------------------------------------------------------
-  # NUMERICAL CLEANING
-  # -------------------------------------------------------
-  
-  k[!is.finite(k)] <- 0
-  
-  k[k < 0] <- 0
-  
-  sk <- sum(k)
-  
-  if(sk <= 0){
-    
-    stop("Kernel degenerou")
+  edges <- (0:d) * delta
+  mid   <- (edges[1:d] + edges[2:(d + 1)]) / 2
+  # kernel: k_0 = F(delta/2), k_h = F((h + 1/2) delta) - F((h - 1/2) delta), h >= 1
+  h <- 0:(d - 1)
+  k <- plnorm((h + 0.5) * delta, meanlog = mu, sdlog = sigma) -
+       plnorm(pmax((h - 0.5) * delta, 0), meanlog = mu, sdlog = sigma)
+  k[!is.finite(k) | k < 0] <- 0
+  k <- k / sum(k)
+  # exact first step: Y_1 = X_1, from Y_0 = 0
+  f0 <- diff(plnorm(edges, meanlog = mu, sdlog = sigma))
+  f0[f0 < 0] <- 0
+  f0 <- f0 / sum(f0)
+  if(!use_fft){
+    m <- max(which(k > .Machine$double.xmin))
+    Srow <- cumsum(k)[pmin(d:1, m)]          # row sums before normalization
+    Srow[Srow <= 0] <- 1
+    f <- MCA_core_cpp(k = k, Srow = Srow, f0 = f0, d = d, steps = n - 1, m = m)
+  } else {
+    Srow <- cumsum(k)[d:1]
+    Srow[Srow < 1e-12] <- 1
+    N <- nextn(2 * d); K <- fft(c(k, rep(0, N - d)))
+    f <- f0
+    for(it in seq_len(n - 1)){
+      g <- Re(fft(fft(c(f / Srow, rep(0, N - d))) * K, inverse = TRUE)) / N
+      f <- g[1:d]; f[f < 0] <- 0; f <- f / sum(f)
+    }
   }
-  
-  # normalização explícita
-  k <- k / sk
-  
-  # -------------------------------------------------------
-  # EFFECTIVE SUPPORT
-  # -------------------------------------------------------
-  
-  tol <- .Machine$double.xmin
-  
-  idx <- which(k > tol)
-  
-  if(length(idx) == 0){
-    
-    stop("Kernel vazio")
-  }
-  
-  m <- max(idx)
-  
-  # -------------------------------------------------------
-  # ROW NORMALIZATION
-  # -------------------------------------------------------
-  
-  cs <- cumsum(k)
-  
-  m_i <- pmin(
-    d:1,
-    m
-  )
-  
-  Srow <- cs[m_i]
-  
-  Srow[Srow <= 0] <- 1
-  
-  # -------------------------------------------------------
-  # MCA VIA C++
-  # -------------------------------------------------------
-  
-  f <- MCA_core_cpp(
-    k = k,
-    Srow = Srow,
-    d = d,
-    n = n,
-    m = m
-  )
-  
-  # -------------------------------------------------------
-  # FINAL CLEANING
-  # -------------------------------------------------------
-  
-  f[!is.finite(f)] <- 0
-  
-  f[f < 0] <- 0
-  
-  sf <- sum(f)
-  
-  if(sf <= 0){
-    
-    stop("Distribuição final degenerou")
-  }
-  
-  f <- f / sf
-  
-  return(list(
-    f = f,
-    mid = mid,
-    delta = delta
-  ))
+  f[!is.finite(f) | f < 0] <- 0
+  list(f = f / sum(f), mid = mid, edges = edges, delta = delta)
 }
 
 # =========================================================
-# IN-CONTROL DISTRIBUTION
+# DISTRIBUTION FUNCTION OF Y ON THE INTERVAL MIDPOINTS (no interpolation)
+# F_Y(y) = sum_i f_Y(Ebar_i) I(Ebar_i <= y),  P(Y < y) = sum_i f_Y(Ebar_i) I(Ebar_i < y)
 # =========================================================
+cdf_mid <- function(f, mid){
+  C <- cumsum(f)
+  function(y){
+    i <- findInterval(y, mid)
+    out <- numeric(length(y)); out[i > 0] <- C[i[i > 0]]
+    if(!is.null(dim(y))) dim(out) <- dim(y)
+    out
+  }
+}
+below_mid <- function(f, mid, y){
+  i <- findInterval(y, mid, left.open = TRUE)
+  ifelse(i > 0, cumsum(f)[pmax(i, 1)], 0)
+}
 
-cat("Computando distribuição IC...\n")
-
-res0 <- MCA_LN(
-  d = d,
-  n = n,
-  mu = mu_0,
-  sigma = sigma_0,
-  Ly = Ly_0
-)
-
-fY0 <- res0$f
-mid0 <- res0$mid
-
-cat("sum(fY0) =", sum(fY0), "\n")
-
-# =========================================================
-# CONTROL LIMITS
-# =========================================================
-
-CL <- safe_weighted_quantile(
-  x = mid0,
-  w = fY0,
-  probs = c(
-    pnorm(-3),
-    1 - pnorm(-3)
-  )
-)
-
-LCLy <- CL[1]
-UCLy <- CL[2]
+# Shewhart limits: weighted empirical quantiles at the midpoints (alpha/2 and 1 - alpha/2)
+shewhart_limits <- function(f, mid, a2 = pnorm(-3)){
+  C <- cumsum(f)
+  c(LCL = mid[which(C >= a2)[1]], UCL = mid[which(C >= 1 - a2)[1]])
+}
+# signal probability P(Y < LCL) + P(Y > UCL)
+signal_prob <- function(f, mid, LCL, UCL)
+  below_mid(f, mid, LCL) + 1 - cdf_mid(f, mid)(UCL)
 
 # =========================================================
-# ARL0
+# IN-CONTROL DISTRIBUTION AND LIMITS
 # =========================================================
+Ly_0 <- Ly_bound(n, sigma_0, mu_0, eps_Ly)
+Ly_1 <- Ly_bound(n, sigma_1, mu_1, eps_Ly)
 
-signal0 <- (
-  mid0 < LCLy |
-    mid0 > UCLy
-)
+cat("Computando distribuicao IC...\n")
+res0 <- MCA_LN(d, n, mu_0, sigma_0, Ly_0, use_fft)
+fY0  <- res0$f; mid0 <- res0$mid; edges0 <- res0$edges
 
-p0 <- sum(
-  signal0 * fY0
-)
+lim  <- shewhart_limits(fY0, mid0)
+LCLy <- unname(lim["LCL"])
+UCLy <- unname(lim["UCL"])
 
-ARL0 <- ifelse(
-  p0 <= 0,
-  Inf,
-  1 / p0
-)
+p0   <- signal_prob(fY0, mid0, LCLy, UCLy)
+ARL0 <- 1 / p0
 
 # =========================================================
-# OUT-OF-CONTROL DISTRIBUTION
+# OUT-OF-CONTROL DISTRIBUTION AND ARL1
 # =========================================================
+cat("Computando distribuicao OOC...\n")
+res1 <- MCA_LN(d, n, mu_1, sigma_1, Ly_1, use_fft)
+fY1  <- res1$f; mid1 <- res1$mid; edges1 <- res1$edges
 
-cat("Computando distribuição OOC...\n")
-
-res1 <- MCA_LN(
-  d = d,
-  n = n,
-  mu = mu_1,
-  sigma = sigma_1,
-  Ly = Ly_1
-)
-
-fY1 <- res1$f
-mid1 <- res1$mid
-
-cat("sum(fY1) =", sum(fY1), "\n")
+p1   <- signal_prob(fY1, mid1, LCLy, UCLy)
+ARL1 <- 1 / p1
 
 # =========================================================
-# ARL1
+# SDRL AND MEDIAN RUN LENGTH (geometric run length)
 # =========================================================
-
-signal1 <- (
-  mid1 < LCLy |
-    mid1 > UCLy
-)
-
-p1 <- sum(
-  signal1 * fY1
-)
-
-ARL1 <- ifelse(
-  p1 <= 0,
-  Inf,
-  1 / p1
-)
+SDRL <- function(p) sqrt(1 - p) / p
+MRL  <- function(p) ceiling(log(0.5) / log(1 - p))
 
 # =========================================================
 # OUTPUT
 # =========================================================
-
 cat("\n====================================\n")
-
-cat("d =", d, "\n")
-cat("n =", n, "\n\n")
-
-cat("LCL Xbar =", LCLy / n, "\n")
-cat("UCL Xbar =", UCLy / n, "\n\n")
-
-cat("LCL Y =", LCLy, "\n")
-cat("UCL Y =", UCLy, "\n\n")
-
-cat("ARL0 =", ARL0, "\n")
-cat("ARL1 =", ARL1, "\n\n")
-
-cat("Delta =", res0$delta, "\n")
-
+cat("d =", d, "  n =", n, "\n")
+cat("Ly_0 =", Ly_0, "  Ly_1 =", Ly_1, "\n\n")
+cat("LCL Xbar =", LCLy / n, "  UCL Xbar =", UCLy / n, "\n")
+cat("LCL Y =", LCLy, "  UCL Y =", UCLy, "\n\n")
+cat("ARL0 =", ARL0, "  SDRL0 =", SDRL(p0), "  MRL0 =", MRL(p0), "\n")
+cat("ARL1 =", ARL1, "  SDRL1 =", SDRL(p1), "  MRL1 =", MRL(p1), "\n")
 cat("====================================\n\n")
 
 # =========================================================
 # SAVE
 # =========================================================
+save(d, n, mu_0, sigma_0, mu_1, sigma_1, Ly_0, Ly_1, LCLy, UCLy,
+     fY0, mid0, edges0, fY1, mid1, edges1,
+     file = "MCA_LN_results.RData")
 
-save(
-  d,
-  n,
-  mu_0,
-  sigma_0,
-  Ly_0,
-  fY0,
-  mid0,
-  fY1,
-  mid1,
-  file = "MCA_LN_results.RData"
-)
-
-Dados <- data.frame(
-  fY0 = fY0,
-  mid0 = mid0,
-  fY1 = fY1,
-  mid1 = mid1
-)
-
-writexl::write_xlsx(
-  Dados,
-  "Dados.xlsx"
-)
+writexl::write_xlsx(data.frame(fY0 = fY0, mid0 = mid0, fY1 = fY1, mid1 = mid1), "Dados.xlsx")
 
 toc()
